@@ -13,6 +13,16 @@
 create schema if not exists extensions;
 create extension if not exists pgcrypto with schema extensions;
 
+-- Las funciones de cliente cambian de firma (ahora usan sesión): se recrean siempre
+do $$
+declare f record;
+begin
+  for f in select p.oid::regprocedure as sig from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+           where n.nspname = 'public' and (p.proname like 'client\_%' or p.proname = '_client') loop
+    execute 'drop function if exists ' || f.sig;
+  end loop;
+end $$;
+
 -- ---------------------------------------------------------------- tablas
 create table if not exists public.staff (
   email      text primary key check (email = lower(email)),
@@ -28,7 +38,10 @@ create table if not exists public.clients (
   id          bigserial primary key,
   phone       text not null unique,
   name        text not null,
-  wd_pass     text not null,                       -- clave de retiro (hash bcrypt)
+  login_pass  text,                                -- contraseña de acceso (hash bcrypt)
+  login_fails int  not null default 0,
+  login_lock  timestamptz,
+  wd_pass     text not null,                       -- clave de retiro, aparte (hash bcrypt)
   wd_fails    int  not null default 0,
   wd_lock     timestamptz,
   invest      bigint not null default 0 check (invest >= 0),
@@ -37,6 +50,18 @@ create table if not exists public.clients (
   referred_by bigint references public.clients(id),
   created_at  timestamptz not null default now()
 );
+
+alter table public.clients add column if not exists login_pass text;
+alter table public.clients add column if not exists login_fails int not null default 0;
+alter table public.clients add column if not exists login_lock timestamptz;
+
+create table if not exists public.client_sessions (
+  token_hash text primary key,
+  client_id  bigint not null references public.clients(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null
+);
+create index if not exists client_sessions_client on public.client_sessions(client_id);
 
 create table if not exists public.projects (
   id            bigserial primary key,
@@ -348,15 +373,31 @@ begin
   return r;
 end $$;
 
-create or replace function public._client(p_phone text, p_lock boolean default true) returns public.clients
+create or replace function public._client(p_token text, p_lock boolean default true) returns public.clients
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
-declare u public.clients; ph text;
+declare u public.clients; h text;
 begin
-  begin ph := public._phone(p_phone); exception when others then raise exception 'Sesión requerida'; end;
-  if p_lock then select * into u from public.clients where phone = ph for update;
-  else select * into u from public.clients where phone = ph; end if;
+  if p_token is null or length(p_token) < 32 or length(p_token) > 200 then raise exception 'Sesión requerida'; end if;
+  h := encode(extensions.digest(p_token, 'sha256'), 'hex');
+  if p_lock then
+    select c.* into u from public.clients c join public.client_sessions x on x.client_id = c.id
+     where x.token_hash = h and x.expires_at > now() for update of c;
+  else
+    select c.* into u from public.clients c join public.client_sessions x on x.client_id = c.id
+     where x.token_hash = h and x.expires_at > now();
+  end if;
   if not found then raise exception 'Sesión requerida'; end if;
   return u;
+end $$;
+
+create or replace function public._new_session(p_client bigint) returns text
+language plpgsql security definer set search_path = public, extensions, pg_temp as $$
+declare t text := encode(extensions.gen_random_bytes(32), 'hex');
+begin
+  delete from public.client_sessions where expires_at < now();
+  insert into public.client_sessions(token_hash, client_id, expires_at)
+  values (encode(extensions.digest(t, 'sha256'), 'hex'), p_client, now() + interval '60 days');
+  return t;
 end $$;
 
 create or replace function public._valid_refs(p_id bigint) returns int language sql stable set search_path = public, pg_temp as $$
@@ -497,12 +538,14 @@ begin
   return jsonb_build_object('valid', false);
 end $$;
 
-create or replace function public.client_register(p_name text, p_phone text, p_ref text, p_wd_pass text) returns jsonb
+create or replace function public.client_register(p_name text, p_phone text, p_ref text, p_password text, p_wd_pass text) returns jsonb
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
 declare ph text := public._phone(p_phone); nm text := trim(coalesce(p_name, '')); c text := upper(trim(coalesce(p_ref, ''))); r public.clients; rid bigint; nid bigint;
 begin
   if length(nm) < 3 or length(nm) > 80 then raise exception 'Nombre inválido'; end if;
-  if length(coalesce(p_wd_pass, '')) < 6 then raise exception 'La clave de retiro debe tener al menos 6 caracteres'; end if;
+  if length(coalesce(p_password, '')) < 8 or length(p_password) > 72 then raise exception 'La contraseña de acceso debe tener entre 8 y 72 caracteres'; end if;
+  if length(coalesce(p_wd_pass, '')) < 6 or length(p_wd_pass) > 72 then raise exception 'La clave de retiro debe tener al menos 6 caracteres'; end if;
+  if p_password = p_wd_pass then raise exception 'La clave de retiro debe ser distinta de tu contraseña de acceso'; end if;
   select * into r from public.clients where ref_code = c;
   if found then rid := r.id;
   elsif c <> '' and c = public._set('invite_code') then rid := null;
@@ -510,8 +553,9 @@ begin
   if exists (select 1 from public.clients where phone = ph) then raise exception 'Este teléfono ya está registrado'; end if;
   loop
     begin
-      insert into public.clients(phone, name, wd_pass, ref_code, referred_by)
-      values (ph, nm, extensions.crypt(p_wd_pass, extensions.gen_salt('bf')), public._rnd(8, 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'), rid)
+      insert into public.clients(phone, name, login_pass, wd_pass, ref_code, referred_by)
+      values (ph, nm, extensions.crypt(p_password, extensions.gen_salt('bf')), extensions.crypt(p_wd_pass, extensions.gen_salt('bf')),
+              public._rnd(8, 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'), rid)
       returning id into nid;
       exit;
     exception when unique_violation then
@@ -519,26 +563,107 @@ begin
     end;
   end loop;
   perform public._aud(ph, 'registro', jsonb_build_object('referred_by', rid));
+  return jsonb_build_object('ok', true, 'token', public._new_session(nid));
+end $$;
+
+create or replace function public.client_login(p_phone text, p_password text) returns jsonb
+language plpgsql security definer set search_path = public, extensions, pg_temp as $$
+declare ph text; u public.clients; bad constant text := 'Teléfono o contraseña incorrectos';
+begin
+  begin ph := public._phone(p_phone); exception when others then return jsonb_build_object('fail', bad); end;
+  select * into u from public.clients where phone = ph for update;
+  if not found then
+    perform extensions.crypt(coalesce(p_password, ''), extensions.gen_salt('bf'));   -- mismo tiempo de respuesta
+    return jsonb_build_object('fail', bad);
+  end if;
+  if u.login_lock is not null and u.login_lock > now() then
+    return jsonb_build_object('fail', 'Demasiados intentos. Inténtalo de nuevo en ' || greatest(1, ceil(extract(epoch from (u.login_lock - now())) / 60)::int) || ' minutos.');
+  end if;
+  if u.login_pass is null or u.login_pass <> extensions.crypt(coalesce(p_password, ''), u.login_pass) then
+    update public.clients set
+           login_lock = case when login_fails + 1 >= 5 then now() + interval '15 minutes' else login_lock end,
+           login_fails = case when login_fails + 1 >= 5 then 0 else login_fails + 1 end
+     where id = u.id;
+    perform public._aud(ph, 'login_fallido');
+    return jsonb_build_object('fail', bad);
+  end if;
+  update public.clients set login_fails = 0, login_lock = null where id = u.id;
+  perform public._aud(ph, 'login');
+  return jsonb_build_object('ok', true, 'token', public._new_session(u.id));
+end $$;
+
+create or replace function public.client_logout(p_token text) returns jsonb
+language plpgsql security definer set search_path = public, extensions, pg_temp as $$
+begin
+  if p_token is not null and length(p_token) between 32 and 200 then
+    delete from public.client_sessions where token_hash = encode(extensions.digest(p_token, 'sha256'), 'hex');
+  end if;
   return jsonb_build_object('ok', true);
 end $$;
 
-create or replace function public.client_login(p_phone text) returns jsonb
+create or replace function public.client_change_password(p_token text, p_current text, p_new text) returns jsonb
+language plpgsql security definer set search_path = public, extensions, pg_temp as $$
+declare u public.clients := public._client(p_token);
+begin
+  if u.login_pass is null or u.login_pass <> extensions.crypt(coalesce(p_current, ''), u.login_pass) then
+    return jsonb_build_object('fail', 'La contraseña actual es incorrecta');
+  end if;
+  if length(coalesce(p_new, '')) < 8 or length(p_new) > 72 then raise exception 'La contraseña nueva debe tener entre 8 y 72 caracteres'; end if;
+  if extensions.crypt(p_new, u.wd_pass) = u.wd_pass then raise exception 'La contraseña de acceso debe ser distinta de tu clave de retiro'; end if;
+  update public.clients set login_pass = extensions.crypt(p_new, extensions.gen_salt('bf')), login_fails = 0, login_lock = null where id = u.id;
+  delete from public.client_sessions where client_id = u.id and token_hash <> encode(extensions.digest(p_token, 'sha256'), 'hex');
+  perform public._aud(u.phone, 'contrasena_cambiada');
+  return jsonb_build_object('ok', true);
+end $$;
+
+-- Recuperar contraseña de acceso: el cliente la solicita con su teléfono, el personal verifica
+-- su identidad y emite un código de un solo uso.
+create or replace function public.client_pw_reset_request(p_phone text) returns jsonb
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
 declare ph text; u public.clients;
 begin
-  begin ph := public._phone(p_phone); exception when others then raise exception 'Teléfono inválido'; end;
+  begin ph := public._phone(p_phone); exception when others then return jsonb_build_object('ok', true); end;
   select * into u from public.clients where phone = ph;
-  if not found then raise exception 'Este teléfono no está registrado. Crea tu cuenta con un código de invitación.'; end if;
-  perform public._aud(ph, 'login');
+  if found then
+    update public.resets set status = 'Vencido' where status = 'Emitido' and expires_at < now();
+    if not exists (select 1 from public.resets where client_id = u.id and kind = 'login' and status in ('Pendiente','Emitido')) then
+      insert into public.resets(client_id, kind) values (u.id, 'login');
+      perform public._aud(ph, 'recuperacion_solicitada', jsonb_build_object('kind', 'login'));
+    end if;
+  end if;
+  return jsonb_build_object('ok', true);   -- misma respuesta exista o no el teléfono
+end $$;
+
+create or replace function public.client_pw_reset_complete(p_phone text, p_code text, p_password text, p_confirm text) returns jsonb
+language plpgsql security definer set search_path = public, extensions, pg_temp as $$
+declare ph text; u public.clients; r public.resets; c text := upper(trim(coalesce(p_code, ''))); bad constant text := 'Código inválido o vencido';
+begin
+  if length(coalesce(p_password, '')) < 8 or length(p_password) > 72 then raise exception 'La contraseña debe tener entre 8 y 72 caracteres'; end if;
+  if p_password <> coalesce(p_confirm, '') then raise exception 'Las contraseñas no coinciden'; end if;
+  begin ph := public._phone(p_phone); exception when others then return jsonb_build_object('fail', bad); end;
+  select * into u from public.clients where phone = ph for update;
+  if not found then return jsonb_build_object('fail', bad); end if;
+  update public.resets set status = 'Vencido' where status = 'Emitido' and expires_at < now();
+  select * into r from public.resets where client_id = u.id and kind = 'login' and status = 'Emitido' order by id desc limit 1 for update;
+  if not found then return jsonb_build_object('fail', bad); end if;
+  if r.code_hash <> encode(extensions.digest(c, 'sha256'), 'hex') then
+    update public.resets set tries = tries + 1, status = case when tries + 1 >= 5 then 'Vencido' else status end where id = r.id;
+    return jsonb_build_object('fail', bad);
+  end if;
+  if extensions.crypt(p_password, u.wd_pass) = u.wd_pass then raise exception 'La contraseña de acceso debe ser distinta de tu clave de retiro'; end if;
+  update public.resets set status = 'Usado' where id = r.id;
+  update public.clients set login_pass = extensions.crypt(p_password, extensions.gen_salt('bf')), login_fails = 0, login_lock = null where id = u.id;
+  delete from public.client_sessions where client_id = u.id;
+  perform public._aud(ph, 'contrasena_restablecida');
   return jsonb_build_object('ok', true);
 end $$;
 
-create or replace function public.client_me(p_phone text) returns jsonb
+create or replace function public.client_me(p_token text) returns jsonb
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
 declare u public.clients; t timestamptz := now();
 begin
   perform public._accrue();
-  u := public._client(p_phone, false);
+  u := public._client(p_token, false);
   return jsonb_build_object(
     'user', jsonb_build_object('id', u.id, 'name', u.name, 'phone', u.phone, 'role', 'investor', 'invest', u.invest, 'earned', u.earned, 'ref_code', u.ref_code, 'has_wd_pass', true),
     'settings', public._public_settings(),
@@ -568,17 +693,17 @@ begin
                   and (n.every_login or not exists (select 1 from public.news_seen s where s.client_id = u.id and s.news_id = n.id))), '[]'));
 end $$;
 
-create or replace function public.client_news_seen(p_phone text, p_id bigint) returns jsonb
+create or replace function public.client_news_seen(p_token text, p_id bigint) returns jsonb
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
-declare u public.clients := public._client(p_phone, false);
+declare u public.clients := public._client(p_token, false);
 begin
   insert into public.news_seen(client_id, news_id) select u.id, n.id from public.news n where n.id = p_id on conflict do nothing;
   return jsonb_build_object('ok', true);
 end $$;
 
-create or replace function public.client_deposit(p_phone text, p_amount numeric, p_ref text, p_receipt text default null) returns jsonb
+create or replace function public.client_deposit(p_token text, p_amount numeric, p_ref text, p_receipt text default null) returns jsonb
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
-declare u public.clients := public._client(p_phone); a bigint := public._money(p_amount); rf text := left(upper(trim(coalesce(p_ref, ''))), 40); rc text := public._img(p_receipt); nid bigint;
+declare u public.clients := public._client(p_token); a bigint := public._money(p_amount); rf text := left(upper(trim(coalesce(p_ref, ''))), 40); rc text := public._img(p_receipt); nid bigint;
 begin
   if length(rf) < 4 then raise exception 'Referencia inválida'; end if;
   if exists (select 1 from public.deposits where ref = rf) then raise exception 'Esa referencia ya fue registrada'; end if;
@@ -588,9 +713,9 @@ begin
   return jsonb_build_object('id', nid);
 end $$;
 
-create or replace function public.client_attach_receipt(p_phone text, p_id bigint, p_receipt text) returns jsonb
+create or replace function public.client_attach_receipt(p_token text, p_id bigint, p_receipt text) returns jsonb
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
-declare u public.clients := public._client(p_phone); d public.deposits; rc text := public._img(p_receipt);
+declare u public.clients := public._client(p_token); d public.deposits; rc text := public._img(p_receipt);
 begin
   if rc is null then raise exception 'Adjunta la imagen del comprobante'; end if;
   select * into d from public.deposits where id = p_id and client_id = u.id and status = 'Pendiente' for update;
@@ -601,17 +726,17 @@ begin
   return jsonb_build_object('ok', true);
 end $$;
 
-create or replace function public.client_receipt(p_phone text, p_id bigint) returns text
+create or replace function public.client_receipt(p_token text, p_id bigint) returns text
 language plpgsql stable security definer set search_path = public, extensions, pg_temp as $$
-declare u public.clients := public._client(p_phone, false); r text;
+declare u public.clients := public._client(p_token, false); r text;
 begin
   select receipt into r from public.deposits where id = p_id and client_id = u.id;
   return r;
 end $$;
 
-create or replace function public.client_buy(p_phone text, p_project_id bigint, p_ha numeric, p_source text) returns jsonb
+create or replace function public.client_buy(p_token text, p_project_id bigint, p_ha numeric, p_source text) returns jsonb
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
-declare u public.clients := public._client(p_phone); p public.projects; m int; cost bigint; er boolean := (p_source = 'earnings');
+declare u public.clients := public._client(p_token); p public.projects; m int; cost bigint; er boolean := (p_source = 'earnings');
         first_buy boolean; rr public.clients; n int; lv public.levels; tp public.projects;
 begin
   select * into p from public.projects where id = p_project_id for update;
@@ -650,9 +775,9 @@ begin
   return jsonb_build_object('ok', true);
 end $$;
 
-create or replace function public.client_withdraw(p_phone text, p_amount numeric, p_bank text, p_wd_password text) returns jsonb
+create or replace function public.client_withdraw(p_token text, p_amount numeric, p_bank text, p_wd_password text) returns jsonb
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
-declare u public.clients := public._client(p_phone); a bigint := public._money(p_amount); bank text := left(trim(coalesce(p_bank, '')), 120);
+declare u public.clients := public._client(p_token); a bigint := public._money(p_amount); bank text := left(trim(coalesce(p_bank, '')), 120);
         w jsonb; fee bigint; used jsonb; due timestamptz;
 begin
   if length(bank) < 6 then raise exception 'Indica banco, tipo y número de cuenta'; end if;
@@ -685,9 +810,9 @@ begin
   return jsonb_build_object('ok', true, 'fee', fee, 'net', a - fee);
 end $$;
 
-create or replace function public.client_wd_reset_request(p_phone text) returns jsonb
+create or replace function public.client_wd_reset_request(p_token text) returns jsonb
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
-declare u public.clients := public._client(p_phone);
+declare u public.clients := public._client(p_token);
 begin
   update public.resets set status = 'Vencido' where status = 'Emitido' and expires_at < now();
   if not exists (select 1 from public.resets where client_id = u.id and kind = 'withdraw' and status in ('Pendiente','Emitido')) then
@@ -697,9 +822,9 @@ begin
   return jsonb_build_object('ok', true);
 end $$;
 
-create or replace function public.client_wd_reset_complete(p_phone text, p_code text, p_wd_password text, p_wd_confirm text) returns jsonb
+create or replace function public.client_wd_reset_complete(p_token text, p_code text, p_wd_password text, p_wd_confirm text) returns jsonb
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
-declare u public.clients := public._client(p_phone); r public.resets; c text := upper(trim(coalesce(p_code, '')));
+declare u public.clients := public._client(p_token); r public.resets; c text := upper(trim(coalesce(p_code, '')));
 begin
   if length(coalesce(p_wd_password, '')) < 6 then raise exception 'La clave de retiro debe tener al menos 6 caracteres'; end if;
   if p_wd_password <> coalesce(p_wd_confirm, '') then raise exception 'Las claves de retiro no coinciden'; end if;
@@ -710,6 +835,7 @@ begin
     update public.resets set tries = tries + 1, status = case when tries + 1 >= 5 then 'Vencido' else status end where id = r.id;
     return jsonb_build_object('fail', 'Código inválido o vencido');
   end if;
+  if u.login_pass is not null and extensions.crypt(p_wd_password, u.login_pass) = u.login_pass then raise exception 'La clave de retiro debe ser distinta de tu contraseña de acceso'; end if;
   update public.resets set status = 'Usado' where id = r.id;
   update public.clients set wd_pass = extensions.crypt(p_wd_password, extensions.gen_salt('bf')), wd_fails = 0, wd_lock = null where id = u.id;
   perform public._aud(u.phone, 'clave_retiro_restablecida');
@@ -845,14 +971,14 @@ begin
   return total;
 end $$;
 
-create or replace function public.client_tasks_today(p_phone text) returns jsonb
+create or replace function public.client_tasks_today(p_token text) returns jsonb
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
 declare u public.clients; t date := public._today(); hm text := public._gt_hm(); st text := public._set('task_start'); en_t text := public._set('task_end');
         is_open boolean; pa bigint; pc int; pe date; v_fails int := 0; v_claimed bigint := 0; ens text[]; nn int; base jsonb; hist jsonb; tasks jsonb; ty text; g jsonb; c bigint;
         total_runs int; done_runs int; maxf constant int := 5;
 begin
   perform public._accrue();
-  u := public._client(p_phone);
+  u := public._client(p_token);
   is_open := hm >= st and hm <= en_t;
   select coalesce(sum(amount), 0), count(*), min(expires_day) into pa, pc, pe from public.rewards
     where client_id = u.id and status = 'Pendiente' and expires_day >= t and day <= t;
@@ -890,9 +1016,9 @@ begin
   return base || jsonb_build_object('status', 'open', 'tasks', tasks);
 end $$;
 
-create or replace function public.client_task_answer(p_phone text, p_id bigint, p_answer text) returns jsonb
+create or replace function public.client_task_answer(p_token text, p_id bigint, p_answer text) returns jsonb
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
-declare u public.clients := public._client(p_phone); t date := public._today(); r public.task_runs; f int; g jsonb; all_done boolean; claimed bigint := 0; hm text := public._gt_hm();
+declare u public.clients := public._client(p_token); t date := public._today(); r public.task_runs; f int; g jsonb; all_done boolean; claimed bigint := 0; hm text := public._gt_hm();
 begin
   select * into r from public.task_runs where id = p_id and client_id = u.id and day = t for update;
   if not found then raise exception 'Tarea no disponible'; end if;

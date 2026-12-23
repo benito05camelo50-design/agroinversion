@@ -1,6 +1,6 @@
 // Service worker: guarda la "carcasa" de la app para que abra rápido y sea instalable.
 // Los datos nunca se guardan: siempre vienen en vivo de Supabase.
-const CACHE = 'agro-v1';
+const CACHE = 'agro-v2';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'api.js', 'config.js', 'manifest.webmanifest', 'vendor/supabase.js', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {

@@ -8,10 +8,10 @@ const sb = (CONFIGURED && window.supabase)
 window.sb = sb;
 if (sb) sb.auth.onAuthStateChange(ev => { if (ev === 'PASSWORD_RECOVERY') { window.__recovery = true; window.dispatchEvent(new Event('agro-recovery')); } });
 
-let PHONE = '';
-try { PHONE = localStorage.getItem('agro_phone') || ''; } catch (e) {}
+let TOKEN = '';
+try { TOKEN = localStorage.getItem('agro_token') || ''; localStorage.removeItem('agro_phone'); } catch (e) {}
 const digits = s => String(s || '').replace(/\D/g, '');
-const setPhone = p => { PHONE = p || ''; try { p ? localStorage.setItem('agro_phone', p) : localStorage.removeItem('agro_phone'); } catch (e) {} };
+const setToken = t => { TOKEN = t || ''; try { t ? localStorage.setItem('agro_token', t) : localStorage.removeItem('agro_token'); } catch (e) {} };
 
 function friendly(err) {
   const m = String((err && err.message) || err || '');
@@ -36,12 +36,15 @@ async function uploadMedia(blob) {
 }
 const blobToDataUrl = b => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(new Error('No se pudo leer la imagen')); r.readAsDataURL(b); });
 
-const ph = () => ({ p_phone: PHONE });
+const ph = () => ({ p_token: TOKEN });
 const R = [
   ['GET', /^\/invite\/(.+)$/, (b, c) => rpc('client_invite_check', { p_code: decodeURIComponent(c) })],
-  ['POST', /^\/register$/, async b => { await rpc('client_register', { p_name: b.name, p_phone: b.phone, p_ref: b.ref, p_wd_pass: b.wd_pass }); setPhone(digits(b.phone)); return { ok: true }; }],
-  ['POST', /^\/login$/, async b => { await rpc('client_login', { p_phone: b.phone }); setPhone(digits(b.phone)); return { ok: true }; }],
-  ['POST', /^\/logout$/, async () => { setPhone(''); if (sb) await sb.auth.signOut(); return { ok: true }; }],
+  ['POST', /^\/register$/, async b => { const r = await rpc('client_register', { p_name: b.name, p_phone: b.phone, p_ref: b.ref, p_password: b.password, p_wd_pass: b.wd_pass }); setToken(r.token); return { ok: true }; }],
+  ['POST', /^\/login$/, async b => { const r = await rpc('client_login', { p_phone: b.phone, p_password: b.password }); setToken(r.token); return { ok: true }; }],
+  ['POST', /^\/logout$/, async () => { const t = TOKEN; setToken(''); if (sb) { try { if (t) await sb.rpc('client_logout', { p_token: t }); } catch (e) {} await sb.auth.signOut(); } return { ok: true }; }],
+  ['POST', /^\/password$/, b => rpc('client_change_password', { ...ph(), p_current: b.current, p_new: b.password })],
+  ['POST', /^\/recovery\/login$/, b => rpc('client_pw_reset_request', { p_phone: b.phone })],
+  ['POST', /^\/recovery\/login\/complete$/, b => rpc('client_pw_reset_complete', { p_phone: b.phone, p_code: b.code, p_password: b.password, p_confirm: b.confirm })],
   ['GET', /^\/tasks\/today$/, () => rpc('client_tasks_today', ph())],
   ['POST', /^\/tasks\/(\d+)\/answer$/, (b, id) => rpc('client_task_answer', { ...ph(), p_id: +id, p_answer: b.answer })],
   ['POST', /^\/deposits$/, b => rpc('client_deposit', { ...ph(), p_amount: b.amount, p_ref: b.ref })],
